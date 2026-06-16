@@ -1,0 +1,10 @@
+title       = "mplus"
+baseURL     = "https://mangaplus-cli.tamnd.com/"
+description = "Browse Manga Plus official manga titles"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/mangaplus-cli"
