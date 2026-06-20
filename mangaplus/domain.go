@@ -2,76 +2,96 @@ package mangaplus
 
 import (
 	"context"
-	"net/url"
+	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes mangaplus as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes mangaplus as a kit Domain.
+//
+// A multi-domain host enables this driver with:
 //
 //	import _ "github.com/tamnd/mangaplus-cli/mangaplus"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// mangaplus:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone mplus binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the mangaplus driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the MangaPlus driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme and identity.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
-		Scheme: "mangaplus",
-		Hosts:  []string{Host},
+		Scheme:  "mangaplus",
+		Aliases: []string{"mplus"},
+		Hosts:   []string{"mangaplus.shueisha.co.jp", Host},
 		Identity: kit.Identity{
 			Binary: "mplus",
 			Short:  "Browse Manga Plus official manga titles",
-			Long: `Browse Manga Plus official manga titles
+			Long: `mplus turns mangaplus.shueisha.co.jp into a fast, scriptable command line.
 
-mplus reads public mangaplus data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+Browse the official Manga Plus catalog by Shueisha, search titles, and fetch
+chapter lists for One Piece, Jujutsu Kaisen, and hundreds more.
+
+Quick start:
+  mplus list --lang en -n 20          English titles
+  mplus search "one piece"            search by title
+  mplus manga 100020                  One Piece detail
+  mplus chapters 100020 -n 10         first 10 chapters
+
+Note: requests from datacenter/VPS IPs may be blocked by the API.`,
+			Site: "mangaplus.shueisha.co.jp",
 			Repo: "https://github.com/tamnd/mangaplus-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and all operations onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `mplus page` and
-	// `ant get mangaplus://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "list",
+		Group:   "browse",
+		List:    true,
+		Summary: "List all available manga titles",
+	}, listOp)
 
-	// List op: members of a page, the home of `mplus links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// mangaplus://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "search",
+		Group:   "browse",
+		List:    true,
+		Summary: "Search manga titles by name or author",
+		Args: []kit.Arg{
+			{Name: "query", Help: "search query (title or author)"},
+		},
+	}, searchOp)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "manga",
+		Group:   "browse",
+		Single:  true,
+		Summary: "Fetch manga title detail by ID",
+		Args: []kit.Arg{
+			{Name: "title-id", Help: "numeric MangaPlus title ID"},
+		},
+	}, mangaOp)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "chapters",
+		Group:   "browse",
+		List:    true,
+		Summary: "List chapters for a manga title",
+		Args: []kit.Arg{
+			{Name: "title-id", Help: "numeric MangaPlus title ID"},
+		},
+	}, chaptersOp)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds a *Client from the kit-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +102,140 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// ---- input structs ----
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
-}
-
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type listInput struct {
+	Lang   string  `kit:"flag" help:"language filter: en, es, fr, id, pt, ru, th, de, vi"`
 	Limit  int     `kit:"flag,inherit" help:"max results"`
 	Client *Client `kit:"inject"`
 }
 
-// --- handlers ---
-
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
-	}
-	return emit(p)
+type searchInput struct {
+	Query  string  `kit:"arg"  help:"search query (title or author)"`
+	Lang   string  `kit:"flag" help:"language filter: en, es, fr, id, pt, ru, th, de, vi"`
+	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Client *Client `kit:"inject"`
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+type mangaInput struct {
+	TitleID string  `kit:"arg"    help:"numeric MangaPlus title ID"`
+	Client  *Client `kit:"inject"`
+}
+
+type chaptersInput struct {
+	TitleID string  `kit:"arg"    help:"numeric MangaPlus title ID"`
+	Limit   int     `kit:"flag,inherit" help:"max chapters"`
+	Client  *Client `kit:"inject"`
+}
+
+// ---- handlers ----
+
+func listOp(ctx context.Context, in listInput, emit func(*Title) error) error {
+	if in.Lang != "" && langToAPI(in.Lang) == "" {
+		return errs.Usage("unknown language %q; use en, es, fr, id, pt, ru, th, de, vi", in.Lang)
+	}
+	titles, err := in.Client.ListAll(ctx)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	filtered := FilterTitles(titles, "", in.Lang)
+	if len(filtered) == 0 {
+		return errs.NotFound("no titles found")
+	}
+	if in.Limit > 0 && in.Limit < len(filtered) {
+		filtered = filtered[:in.Limit]
+	}
+	for i := range filtered {
+		if err := emit(&filtered[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full mangaplus.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized mangaplus reference: %q", input)
+func searchOp(ctx context.Context, in searchInput, emit func(*Title) error) error {
+	if in.Lang != "" && langToAPI(in.Lang) == "" {
+		return errs.Usage("unknown language %q; use en, es, fr, id, pt, ru, th, de, vi", in.Lang)
 	}
-	return "page", id, nil
+	titles, err := in.Client.ListAll(ctx)
+	if err != nil {
+		return mapErr(err)
+	}
+	results := FilterTitles(titles, in.Query, in.Lang)
+	if len(results) == 0 {
+		return errs.NotFound("no results for %q", in.Query)
+	}
+	if in.Limit > 0 && in.Limit < len(results) {
+		results = results[:in.Limit]
+	}
+	for i := range results {
+		if err := emit(&results[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("mangaplus has no resource type %q", uriType)
+func mangaOp(ctx context.Context, in mangaInput, emit func(*TitleDetail) error) error {
+	id, err := parseTitleID(in.TitleID)
+	if err != nil {
+		return err
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	detail, err := in.Client.GetDetail(ctx, id)
+	if err != nil {
+		return mapErr(err)
+	}
+	return emit(detail)
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+func chaptersOp(ctx context.Context, in chaptersInput, emit func(*Chapter) error) error {
+	id, err := parseTitleID(in.TitleID)
+	if err != nil {
+		return err
 	}
-	return strings.Trim(input, "/")
+	chapters, err := in.Client.GetChapters(ctx, id)
+	if err != nil {
+		return mapErr(err)
+	}
+	if len(chapters) == 0 {
+		return errs.NotFound("no chapters found for title %d", id)
+	}
+	limit := in.Limit
+	if limit > 0 && limit < len(chapters) {
+		chapters = chapters[:limit]
+	}
+	for i := range chapters {
+		if err := emit(&chapters[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+func parseTitleID(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	id, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, errs.Usage("title ID must be a number, got %q", s)
+	}
+	return id, nil
+}
+
+// mapErr converts library errors into kit error kinds.
 func mapErr(err error) error {
-	return err
+	switch {
+	case err == nil:
+		return nil
+	case err == ErrNotFound:
+		return errs.NotFound("%s", err.Error())
+	case err == ErrBanned:
+		return fmt.Errorf("%w", err)
+	default:
+		return err
+	}
 }
